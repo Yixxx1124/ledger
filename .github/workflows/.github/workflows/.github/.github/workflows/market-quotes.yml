@@ -1,0 +1,71 @@
+name: Ledger 台股行情更新
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 8,12 * * 1-5'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ledger-market-quotes
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download official closing prices
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, math, pathlib, re
+          path = pathlib.Path('market-quotes.json')
+          doc = json.loads(path.read_text()) if path.exists() else {'markets': {}}
+          markets = doc.setdefault('markets', {})
+          sources = [
+            ('證交所', 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL', 'Code', 'ClosingPrice'),
+            ('櫃買中心', 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes', 'SecuritiesCompanyCode', 'Close'),
+          ]
+          success = 0
+          for name, url, code, price in sources:
+              try:
+                  req = urllib.request.Request(url, headers={'User-Agent': 'Ledger-public-quotes/1.0', 'Accept': 'application/json'})
+                  with urllib.request.urlopen(req, timeout=35) as r:
+                      rows = json.load(r)
+                  if not isinstance(rows, list):
+                      raise ValueError('Not an array')
+                  def valid(row):
+                      try:
+                          p = float(str(row.get(price, '')).replace(',', '').strip())
+                          return bool(re.fullmatch(r'[0-9A-Z]{1,12}', str(row.get(code, '')).strip())) and math.isfinite(p) and p > 0
+                      except (ValueError, TypeError):
+                          return False
+                  if not any(valid(r) for r in rows if isinstance(r, dict)):
+                      raise ValueError('No valid prices')
+                  old = markets.get(name, {})
+                  if old.get('rows') != rows:
+                      markets[name] = {'fetched': int(time.time()*1000), 'rows': rows}
+                  success += 1
+                  print(name, len(rows), 'rows')
+              except Exception as e:
+                  print('::warning::'+name+' fetch failed: '+str(e))
+          if not success:
+              raise SystemExit('Both official sources failed; previous file retained')
+          path.write_text(json.dumps(doc, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+          PY
+
+      - name: Publish public price file
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add market-quotes.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Update public Taiwan stock closing prices'
+          git pull --rebase origin main
+          git push origin HEAD:main
